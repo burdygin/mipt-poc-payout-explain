@@ -48,15 +48,15 @@ class Examples(unittest.TestCase):
 
     def check(self, folder: str) -> None:
         d = EXAMPLES / folder
-        done = run_cli(str(d / "операции.csv"), str(d / "выплаты.csv"))
+        done = run_cli(str(d / "operations.csv"), str(d / "payouts.csv"))
         self.assertEqual(done.returncode, 2, done.stderr)
-        self.assertEqual(done.stdout, (d / "результат.txt").read_text(encoding="utf-8"))
+        self.assertEqual(done.stdout, (d / "expected.txt").read_text(encoding="utf-8"))
 
     def test_week(self) -> None:
-        self.check("неделя")
+        self.check("week")
 
     def test_unparsed_row(self) -> None:
-        self.check("строка_не_разобрана")
+        self.check("bad_row")
 
 
 class RowRules(unittest.TestCase):
@@ -122,7 +122,7 @@ class Verdicts(unittest.TestCase):
         self.tmp.cleanup()
 
     def files(self, ops: str, payouts: str) -> tuple[Path, Path]:
-        o, p = self.dir / "операции.csv", self.dir / "выплаты.csv"
+        o, p = self.dir / "operations.csv", self.dir / "payouts.csv"
         o.write_text(OPS_HEADER + ops, encoding="utf-8")
         p.write_text(PAYOUT_HEADER + payouts, encoding="utf-8")
         return o, p
@@ -195,8 +195,8 @@ class LessonTask(unittest.TestCase):
 
     @unittest.skip("задача на занятие: сверка комиссии со ставкой артикула")
     def test_commission_not_at_rate(self) -> None:
-        d = EXAMPLES / "неделя"
-        done = run_cli(str(d / "операции.csv"), str(d / "выплаты.csv"), "--ставки", str(d / "ставки.csv"))
+        d = EXAMPLES / "week"
+        done = run_cli(str(d / "operations.csv"), str(d / "payouts.csv"), "--rates", str(d / "rates.csv"))
         flagged = [s for s in done.stdout.splitlines() if "комиссия не по ставке" in s]
         self.assertEqual(
             flagged,

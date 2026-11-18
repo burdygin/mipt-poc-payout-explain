@@ -7,10 +7,11 @@
 Результат: по каждой выплате один из трёх ответов —
   ОБЪЯСНЕНО     операции дают ровно сумму выплаты; видно, из каких строк она сложилась;
   НЕ СХОДИТСЯ   операций файла не хватает, чтобы объяснить выплату, — ручной разбор;
-  ОСТАНОВЛЕНО   строку не удалось разобрать, сумму не считаем.
+  ОСТАНОВЛЕНО   строку или выплату не удалось разобрать, сумма не считается.
 
 Код выхода: 0 — все выплаты объяснены; 2 — есть необъяснённые или остановленные
-(это честный ответ, а не сбой); 1 — запустить не удалось (нет файла, не те столбцы).
+(это честный ответ, а не сбой); 1 — запустить не удалось (нет файла, не те столбцы,
+не та кодировка).
 
 Только стандартная библиотека Python 3.9+.
 """
@@ -19,15 +20,17 @@ from __future__ import annotations
 
 import argparse
 import csv
+import re
 import sys
 from dataclasses import dataclass
 from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from typing import Iterable, Optional, Sequence
+from typing import Iterator, Optional, Sequence
 
 KOPECK = Decimal("0.01")
+MONEY = re.compile(r"-?\d+(\.\d{1,2})?")
 
 
 class Marketplace(Enum):
@@ -49,7 +52,7 @@ class Kind(Enum):
 
 # Начисления продавцу не бывают отрицательными, удержания — положительными.
 INCOME = frozenset({Kind.SALE, Kind.COMPENSATION})
-# Операции, которые без номера заказа не к чему привязать.
+# Операции, которые без заказа и артикула не к чему привязать.
 NEEDS_ORDER = frozenset({Kind.SALE, Kind.RETURN, Kind.COMMISSION, Kind.LOGISTICS})
 
 OPERATION_COLUMNS = ("площадка", "дата", "заказ", "артикул", "вид", "сумма")
@@ -63,7 +66,7 @@ class Verdict(Enum):
 
 
 class InputError(Exception):
-    """Файл нельзя прочитать как вход: его нет или в нём не те столбцы."""
+    """Файл нельзя прочитать как вход: его нет, в нём не те столбцы или не та кодировка."""
 
 
 @dataclass(frozen=True)
@@ -87,6 +90,13 @@ class Payout:
 
     def covers(self, marketplace: Marketplace, day: date) -> bool:
         return self.marketplace is marketplace and self.start <= day <= self.end
+
+    def overlaps(self, other: Payout) -> bool:
+        return (
+            self.marketplace is other.marketplace
+            and self.start <= other.end
+            and other.start <= self.end
+        )
 
 
 @dataclass(frozen=True)
@@ -130,23 +140,33 @@ class Explanation:
     verdict: Verdict
     breakdown: tuple[KindTotal, ...]
     computed: Decimal
-    problems: tuple[RowProblem, ...]
+    stops: tuple[str, ...]  # причины остановки, по одной на строку отчёта
 
 
 @dataclass(frozen=True)
 class Report:
     explanations: tuple[Explanation, ...]
     payout_problems: tuple[PayoutProblem, ...]
-    outside: tuple[Operation, ...]
+    outside: tuple[int, ...]  # разобранные строки вне всех периодов
+    unparsed_outside: tuple[RowProblem, ...]  # неразобранные строки, не задевшие ни одну выплату
 
     @property
     def all_explained(self) -> bool:
-        return not self.payout_problems and all(
-            e.verdict is Verdict.EXPLAINED for e in self.explanations
+        return (
+            bool(self.explanations)
+            and not self.payout_problems
+            and all(e.verdict is Verdict.EXPLAINED for e in self.explanations)
         )
 
 
 # ---------- вход ----------
+
+
+class Malformed:
+    """Строка CSV, в которой ячеек больше или меньше, чем столбцов в заголовке."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
 
 
 def _parse_enum(enum: type[Enum], raw: str, what: str):
@@ -165,70 +185,81 @@ def _parse_date(raw: str, what: str) -> date:
 
 
 def _parse_money(raw: str, what: str) -> Decimal:
-    try:
-        value = Decimal(raw)
-    except InvalidOperation:
-        raise ValueError(f"{what} «{raw}» не число; дробная часть — через точку") from None
-    if not value.is_finite() or value != value.quantize(KOPECK):
-        raise ValueError(f"{what} «{raw}» — не сумма в рублях с копейками")
-    return value
+    if not MONEY.fullmatch(raw):
+        raise ValueError(
+            f"{what} «{raw}» не сумма: нужны цифры, дробная часть через точку, не больше двух знаков"
+        )
+    return Decimal(raw)
 
 
-def _read_rows(path: Path, columns: Sequence[str]) -> Iterable[tuple[int, dict[str, str]]]:
+def _required(row: dict[str, str], key: str, missing: str) -> str:
+    if not row[key]:
+        raise ValueError(missing)
+    return row[key]
+
+
+def _read_rows(path: Path, columns: Sequence[str]) -> Iterator[tuple[int, dict[str, str] | Malformed]]:
     try:
         handle = path.open(encoding="utf-8-sig", newline="")
     except OSError as error:
         raise InputError(f"{path}: файл не открылся ({error.strerror})") from None
-    with handle:
-        reader = csv.DictReader(handle)
-        header = tuple(reader.fieldnames or ())
-        if header != tuple(columns):
-            raise InputError(
-                f"{path}: столбцы {', '.join(header) or '—'}; нужны {', '.join(columns)}"
-            )
-        for row in reader:
-            if None in row:  # лишние ячейки в строке
-                yield reader.line_num, {"__extra__": "1"}
-                continue
-            yield reader.line_num, {k: (v or "").strip() for k, v in row.items()}
+    try:
+        with handle:
+            reader = csv.DictReader(handle)
+            header = tuple(reader.fieldnames or ())
+            if header != tuple(columns):
+                raise InputError(
+                    f"{path}: столбцы {', '.join(header) or '—'}; нужны {', '.join(columns)}"
+                )
+            for row in reader:
+                if None in row:
+                    yield reader.line_num, Malformed("в строке больше ячеек, чем столбцов")
+                elif None in row.values():
+                    yield reader.line_num, Malformed("в строке меньше ячеек, чем столбцов")
+                else:
+                    yield reader.line_num, {k: v.strip() for k, v in row.items()}
+    except UnicodeDecodeError:
+        raise InputError(f"{path}: файл не в кодировке UTF-8 — сохраните его как «CSV UTF-8»") from None
+    except csv.Error as error:
+        raise InputError(f"{path}: CSV не разобран ({error})") from None
 
 
-def parse_operation(line: int, row: dict[str, str]) -> Operation | RowProblem:
-    """Правила строки операций. Первое нарушенное правило — причина остановки."""
-    if "__extra__" in row:
-        return RowProblem(line, "в строке больше ячеек, чем столбцов")
-    if any(v == "" for k, v in row.items() if k not in ("заказ", "артикул")):
-        return RowProblem(line, "не заполнены площадка, дата, вид или сумма")
+def parse_operation(line: int, row: dict[str, str] | Malformed) -> Operation | RowProblem:
+    """Правила строки операций. Первое нарушенное правило — причина остановки.
+
+    Поля читаются по порядку: площадка, дата, вид, сумма. Всё, что прочитано до
+    нарушения, сохраняется в RowProblem — так строка останавливает только свои выплаты.
+    """
+    if isinstance(row, Malformed):
+        return RowProblem(line, row.reason)
+    marketplace: Optional[Marketplace] = None
+    day: Optional[date] = None
     try:
-        marketplace = _parse_enum(Marketplace, row["площадка"], "площадка")
-    except ValueError as error:
-        return RowProblem(line, str(error))
-    try:
-        day = _parse_date(row["дата"], "дата")
-    except ValueError as error:
-        return RowProblem(line, str(error), marketplace)
-    try:
-        kind = _parse_enum(Kind, row["вид"], "вид")
-        amount = _parse_money(row["сумма"], "сумма")
+        marketplace = _parse_enum(Marketplace, _required(row, "площадка", "не заполнена площадка"), "площадка")
+        day = _parse_date(_required(row, "дата", "не заполнена дата"), "дата")
+        kind = _parse_enum(Kind, _required(row, "вид", "не заполнен вид"), "вид")
+        amount = _parse_money(_required(row, "сумма", "не заполнена сумма"), "сумма")
     except ValueError as error:
         return RowProblem(line, str(error), marketplace, day)
     if kind in INCOME and amount < 0:
         return RowProblem(line, f"{kind.value} с минусом: начисление не бывает удержанием", marketplace, day)
     if kind not in INCOME and amount > 0:
-        return RowProblem(line, f"{kind.value} с плюсом: удержание не бывает начислением", marketplace, day)
+        return RowProblem(line, f"{kind.value} без минуса: удержание не бывает начислением", marketplace, day)
     if kind in NEEDS_ORDER and not row["заказ"]:
         return RowProblem(line, f"{kind.value} без номера заказа", marketplace, day)
+    if kind in NEEDS_ORDER and not row["артикул"]:
+        return RowProblem(line, f"{kind.value} без артикула", marketplace, day)
     return Operation(line, marketplace, day, row["заказ"], row["артикул"], kind, amount)
 
 
-def parse_payout(line: int, row: dict[str, str]) -> Payout | PayoutProblem:
-    if "__extra__" in row:
-        return PayoutProblem(line, "в строке больше ячеек, чем столбцов")
+def parse_payout(line: int, row: dict[str, str] | Malformed) -> Payout | PayoutProblem:
+    if isinstance(row, Malformed):
+        return PayoutProblem(line, row.reason)
     try:
-        marketplace = _parse_enum(Marketplace, row["площадка"], "площадка")
-        start = _parse_date(row["с"], "начало периода")
-        end = _parse_date(row["по"], "конец периода")
-        amount = _parse_money(row["выплата"], "выплата")
+        marketplace = _parse_enum(Marketplace, _required(row, "площадка", "не заполнена площадка"), "площадка")
+        start = _parse_date(_required(row, "с", "не заполнено начало периода"), "начало периода")
+        end = _parse_date(_required(row, "по", "не заполнен конец периода"), "конец периода")
+        amount = _parse_money(_required(row, "выплата", "не заполнена выплата"), "выплата")
     except ValueError as error:
         return PayoutProblem(line, str(error))
     if start > end:
@@ -241,7 +272,10 @@ def read_operations(path: Path) -> tuple[list[Operation], list[RowProblem]]:
     problems: list[RowProblem] = []
     for line, row in _read_rows(path, OPERATION_COLUMNS):
         parsed = parse_operation(line, row)
-        (operations if isinstance(parsed, Operation) else problems).append(parsed)
+        if isinstance(parsed, Operation):
+            operations.append(parsed)
+        else:
+            problems.append(parsed)
     return operations, problems
 
 
@@ -250,29 +284,31 @@ def read_payouts(path: Path) -> tuple[list[Payout], list[PayoutProblem]]:
     problems: list[PayoutProblem] = []
     for line, row in _read_rows(path, PAYOUT_COLUMNS):
         parsed = parse_payout(line, row)
-        (payouts if isinstance(parsed, Payout) else problems).append(parsed)
-    # Пересекающиеся периоды одной площадки посчитали бы одну операцию дважды.
-    overlapping: set[int] = set()
-    for i, a in enumerate(payouts):
-        for b in payouts[i + 1 :]:
-            if a.marketplace is b.marketplace and a.start <= b.end and b.start <= a.end:
-                overlapping.update((a.line, b.line))
-    for p in payouts:
-        if p.line in overlapping:
-            others = sorted(overlapping - {p.line})
-            problems.append(PayoutProblem(p.line, f"период пересекается с выплатой в строке {', '.join(map(str, others))}"))
-    payouts = [p for p in payouts if p.line not in overlapping]
-    problems.sort(key=lambda p: p.line)
+        if isinstance(parsed, Payout):
+            payouts.append(parsed)
+        else:
+            problems.append(parsed)
     return payouts, problems
 
 
 # ---------- обработка ----------
 
 
-def explain(payout: Payout, operations: Sequence[Operation], problems: Sequence[RowProblem]) -> Explanation:
-    blocking = tuple(p for p in problems if p.blocks(payout))
-    if blocking:
-        return Explanation(payout, Verdict.STOPPED, (), Decimal(0), blocking)
+def explain(
+    payout: Payout,
+    payouts: Sequence[Payout],
+    operations: Sequence[Operation],
+    problems: Sequence[RowProblem],
+) -> Explanation:
+    stops: list[str] = []
+    # Пересекающиеся периоды одной площадки посчитали бы одну операцию дважды.
+    others = [p.line for p in payouts if p is not payout and p.overlaps(payout)]
+    if others:
+        whom = plural(len(others), "выплатой в строке", "выплатами в строках", "выплатами в строках")
+        stops.append(f"период пересекается с {whom} {', '.join(map(str, others))}")
+    stops += [f"строка {pr.line}: {pr.reason}" for pr in problems if pr.blocks(payout)]
+    if stops:
+        return Explanation(payout, Verdict.STOPPED, (), Decimal(0), tuple(stops))
     mine = [op for op in operations if payout.covers(op.marketplace, op.day)]
     breakdown = tuple(
         KindTotal(kind, sum((op.amount for op in ops), Decimal(0)), tuple(op.line for op in ops))
@@ -288,14 +324,23 @@ def explain(payout: Payout, operations: Sequence[Operation], problems: Sequence[
 def build_report(operations_path: Path, payouts_path: Path) -> Report:
     operations, row_problems = read_operations(operations_path)
     payouts, payout_problems = read_payouts(payouts_path)
-    explanations = tuple(explain(p, operations, row_problems) for p in payouts)
+    explanations = tuple(explain(p, payouts, operations, row_problems) for p in payouts)
     outside = tuple(
-        op for op in operations if not any(p.covers(op.marketplace, op.day) for p in payouts)
+        op.line for op in operations if not any(p.covers(op.marketplace, op.day) for p in payouts)
     )
-    return Report(explanations, tuple(payout_problems), outside)
+    unparsed_outside = tuple(pr for pr in row_problems if not any(pr.blocks(p) for p in payouts))
+    return Report(explanations, tuple(payout_problems), outside, unparsed_outside)
 
 
 # ---------- результат ----------
+
+
+def plural(n: int, one: str, few: str, many: str) -> str:
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14):
+        return few
+    return many
 
 
 def money(value: Decimal, signed: bool = False) -> str:
@@ -310,42 +355,28 @@ def money(value: Decimal, signed: bool = False) -> str:
 
 
 def lines_ref(lines: Sequence[int]) -> str:
-    word = "строка" if len(lines) == 1 else "строки"
-    return f"{word} {', '.join(map(str, lines))}"
-
-
-def plural_rows(n: int) -> str:
-    if n % 10 == 1 and n % 100 != 11:
-        return f"{n} строка"
-    if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14):
-        return f"{n} строки"
-    return f"{n} строк"
-
-
-def plural_ops(n: int) -> str:
-    if n % 10 == 1 and n % 100 != 11:
-        return f"{n} операция"
-    if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14):
-        return f"{n} операции"
-    return f"{n} операций"
+    return f"{plural(len(lines), 'строка', 'строки', 'строки')} {', '.join(map(str, lines))}"
 
 
 def render(report: Report) -> str:
     out: list[str] = []
+    if not report.explanations and not report.payout_problems:
+        out += ["В файле выплат нет ни одной выплаты — объяснять нечего.", ""]
     for e in report.explanations:
         p = e.payout
         out.append(
             f"{p.marketplace.value} · {p.start:%d.%m.%Y}–{p.end:%d.%m.%Y} · выплата {money(p.amount)}"
         )
         if e.verdict is Verdict.STOPPED:
-            out.append(f"{e.verdict.value}: не разобрано строк — {len(e.problems)}, сумму не считаю.")
-            out.extend(f"  строка {pr.line}: {pr.reason}" for pr in e.problems)
+            out.append(f"{e.verdict.value} — сумму не считаю:")
+            out.extend(f"  {reason}" for reason in e.stops)
             out.append("")
             continue
-        count = sum(len(k.lines) for k in e.breakdown)
+        n = sum(len(k.lines) for k in e.breakdown)
         if e.verdict is Verdict.EXPLAINED:
-            out.append(f"{e.verdict.value}: {plural_ops(count)} периода дают ровно сумму выплаты.")
-        elif count == 0:
+            ops = plural(n, "операция периода даёт", "операции периода дают", "операций периода дают")
+            out.append(f"{e.verdict.value}: {n} {ops} ровно сумму выплаты.")
+        elif n == 0:
             out.append(f"{e.verdict.value}: за период нет ни одной операции — ручной разбор.")
         else:
             gap = p.amount - e.computed
@@ -360,11 +391,15 @@ def render(report: Report) -> str:
             out.append(f"  {'итого':<12}{money(e.computed):>14}")
         out.append("")
     for pp in report.payout_problems:
-        out.append(f"{Verdict.STOPPED.value}: выплата в строке {pp.line} не разобрана — {pp.reason}.")
+        out.append(f"{Verdict.STOPPED.value} — выплата в строке {pp.line} не разобрана: {pp.reason}.")
         out.append("")
     if report.outside:
-        lines = sorted(op.line for op in report.outside)
-        out.append(f"Вне периодов выплат: {plural_rows(len(lines))} ({', '.join(map(str, lines))}) — в расчёт не вошли.")
+        verb = plural(len(report.outside), "не вошла", "не вошли", "не вошли")
+        out.append(f"Вне периодов выплат, в расчёт {verb}: {lines_ref(report.outside)}.")
+    if report.unparsed_outside:
+        verb = plural(len(report.unparsed_outside), "не разобрана", "не разобраны", "не разобраны")
+        out.append(f"Вне периодов выплат, {verb}:")
+        out.extend(f"  строка {pr.line}: {pr.reason}" for pr in report.unparsed_outside)
     return "\n".join(out).rstrip() + "\n"
 
 
@@ -385,6 +420,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 if __name__ == "__main__":
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
+    # Консоль Windows по умолчанию не в UTF-8: без этого кириллица в выводе ломается.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     sys.exit(main())

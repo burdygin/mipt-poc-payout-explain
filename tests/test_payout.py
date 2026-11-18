@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -9,6 +10,7 @@ import unittest
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
+from typing import Optional
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -21,12 +23,13 @@ OPS_HEADER = "площадка,дата,заказ,артикул,вид,сум�
 PAYOUT_HEADER = "площадка,с,по,выплата\n"
 
 
-def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+def run_cli(*args: str, env: Optional[dict[str, str]] = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(ROOT / "payout.py"), *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
+        env={**os.environ, **(env or {})},
     )
 
 
@@ -44,7 +47,7 @@ def row(**cells: str) -> dict[str, str]:
 
 
 class Examples(unittest.TestCase):
-    """Пример из README: вывод совпадает с файлом результата побайтно."""
+    """Примеры из README: вывод совпадает с expected.txt побайтно."""
 
     def check(self, folder: str) -> None:
         d = EXAMPLES / folder
@@ -55,7 +58,7 @@ class Examples(unittest.TestCase):
     def test_week(self) -> None:
         self.check("week")
 
-    def test_unparsed_row(self) -> None:
+    def test_bad_row(self) -> None:
         self.check("bad_row")
 
 
@@ -77,42 +80,55 @@ class RowRules(unittest.TestCase):
         )
 
     def test_unknown_marketplace(self) -> None:
-        self.assertIn("площадка «Маркет»", self.problem(площадка="Маркет").reason)
+        p = self.problem(площадка="Маркет")
+        self.assertIn("площадка «Маркет»", p.reason)
+        self.assertIsNone(p.marketplace)
 
-    def test_bad_date(self) -> None:
+    def test_bad_date_keeps_marketplace(self) -> None:
         p = self.problem(дата="02.11.2026")
         self.assertIn("ГГГГ-ММ-ДД", p.reason)
         self.assertIs(p.marketplace, Marketplace.WB)
         self.assertIsNone(p.day)
 
+    def test_empty_amount_keeps_marketplace_and_date(self) -> None:
+        p = self.problem(сумма="")
+        self.assertEqual(p.reason, "не заполнена сумма")
+        self.assertIs(p.marketplace, Marketplace.WB)
+        self.assertEqual(p.day, date(2026, 11, 2))
+
+    def test_empty_kind_keeps_marketplace_and_date(self) -> None:
+        p = self.problem(вид="")
+        self.assertEqual(p.reason, "не заполнен вид")
+        self.assertEqual((p.marketplace, p.day), (Marketplace.WB, date(2026, 11, 2)))
+
     def test_unknown_kind(self) -> None:
         self.assertIn("вид «эквайринг»", self.problem(вид="эквайринг").reason)
 
-    def test_comma_decimal(self) -> None:
-        self.assertIn("через точку", self.problem(сумма="100,50").reason)
-
-    def test_fraction_of_kopeck(self) -> None:
-        self.assertIn("с копейками", self.problem(сумма="100.005").reason)
+    def test_amount_formats(self) -> None:
+        for raw in ("100,50", "100.005", "1e2", "+5.00", "сто"):
+            with self.subTest(raw=raw):
+                self.assertIn("не сумма", self.problem(сумма=raw).reason)
+        for raw, kind in (("100", "продажа"), ("100.5", "продажа"), ("-0.01", "комиссия")):
+            with self.subTest(raw=raw):
+                self.assertIsInstance(payout.parse_operation(2, row(сумма=raw, вид=kind)), Operation)
 
     def test_income_with_minus(self) -> None:
         self.assertIn("продажа с минусом", self.problem(сумма="-100.00").reason)
 
-    def test_deduction_with_plus(self) -> None:
-        self.assertIn("комиссия с плюсом", self.problem(вид="комиссия", сумма="25.00").reason)
+    def test_deduction_without_minus(self) -> None:
+        self.assertIn("комиссия без минуса", self.problem(вид="комиссия", сумма="25.00").reason)
 
-    def test_sale_without_order(self) -> None:
+    def test_sale_without_order_or_sku(self) -> None:
         self.assertIn("без номера заказа", self.problem(заказ="").reason)
+        self.assertIn("без артикула", self.problem(артикул="").reason)
 
     def test_storage_without_order_is_fine(self) -> None:
         parsed = payout.parse_operation(2, row(вид="хранение", заказ="", артикул="", сумма="-5.00"))
         self.assertIsInstance(parsed, Operation)
 
-    def test_empty_amount(self) -> None:
-        self.assertIn("не заполнены", self.problem(сумма="").reason)
-
 
 class Verdicts(unittest.TestCase):
-    """Три ответа и коды выхода на собранных в тесте файлах."""
+    """Три ответа, остановки и коды выхода на собранных в тесте файлах."""
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -136,6 +152,10 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("ОБЪЯСНЕНО: 2 операции периода дают ровно сумму выплаты.", done.stdout)
 
+    def test_one_operation_singular(self) -> None:
+        o, p = self.files("WB,2026-11-02,W-1,A-01,продажа,1000.00\n", "WB,2026-11-02,2026-11-08,1000.00\n")
+        self.assertIn("ОБЪЯСНЕНО: 1 операция периода даёт ровно сумму выплаты.", run_cli(str(o), str(p)).stdout)
+
     def test_kopeck_gap_is_mismatch(self) -> None:
         o, p = self.files("WB,2026-11-02,W-1,A-01,продажа,1000.00\n", "WB,2026-11-02,2026-11-08,1000.01\n")
         report = payout.build_report(o, p)
@@ -147,42 +167,70 @@ class Verdicts(unittest.TestCase):
         text = payout.render(payout.build_report(o, p))
         self.assertIn("НЕ СХОДИТСЯ: за период нет ни одной операции — ручной разбор.", text)
 
-    def test_row_without_date_stops_every_payout_of_its_marketplace(self) -> None:
+    def test_no_payouts_exit_2(self) -> None:
+        o, p = self.files("WB,2026-11-02,W-1,A-01,продажа,1000.00\n", "")
+        done = run_cli(str(o), str(p))
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("В файле выплат нет ни одной выплаты", done.stdout)
+
+    def test_unparsed_row_stops_only_its_payouts(self) -> None:
         o, p = self.files(
-            "WB,вчера,W-1,A-01,продажа,1000.00\nOzon,2026-11-02,O-1,B-10,продажа,500.00\n",
-            "WB,2026-11-02,2026-11-08,0.00\nWB,2026-11-09,2026-11-15,0.00\nOzon,2026-11-02,2026-11-08,500.00\n",
+            "WB,вчера,W-1,A-01,продажа,1000.00\n"
+            "Ozon,2026-11-02,O-1,B-10,продажа,500.00\n"
+            "Ozon,2026-11-09,O-2,B-10,продажа,\n",
+            "WB,2026-11-02,2026-11-08,0.00\nWB,2026-11-09,2026-11-15,0.00\n"
+            "Ozon,2026-11-02,2026-11-08,500.00\nOzon,2026-11-09,2026-11-15,0.00\n",
         )
         verdicts = [e.verdict for e in payout.build_report(o, p).explanations]
-        self.assertEqual(verdicts, [Verdict.STOPPED, Verdict.STOPPED, Verdict.EXPLAINED])
+        self.assertEqual(verdicts, [Verdict.STOPPED, Verdict.STOPPED, Verdict.EXPLAINED, Verdict.STOPPED])
 
-    def test_bad_row_outside_period_does_not_stop(self) -> None:
+    def test_unparsed_row_outside_periods_is_reported(self) -> None:
         o, p = self.files(
             "WB,2026-11-02,W-1,A-01,продажа,1000.00\nWB,2026-11-20,W-9,A-01,эквайринг,-1.00\n",
             "WB,2026-11-02,2026-11-08,1000.00\n",
         )
-        self.assertIs(payout.build_report(o, p).explanations[0].verdict, Verdict.EXPLAINED)
+        report = payout.build_report(o, p)
+        self.assertIs(report.explanations[0].verdict, Verdict.EXPLAINED)
+        self.assertIn("Вне периодов выплат, не разобрана:\n  строка 3: вид «эквайринг»", payout.render(report))
 
-    def test_overlapping_payouts_are_stopped(self) -> None:
+    def test_overlapping_payouts_are_stopped_per_marketplace(self) -> None:
         o, p = self.files(
-            "WB,2026-11-05,W-1,A-01,продажа,1000.00\n",
-            "WB,2026-11-02,2026-11-08,1000.00\nWB,2026-11-05,2026-11-12,1000.00\n",
+            "WB,2026-11-05,W-1,A-01,продажа,1000.00\nOzon,2026-11-05,O-1,B-10,продажа,1000.00\n",
+            "WB,2026-11-02,2026-11-08,1000.00\nWB,2026-11-05,2026-11-12,1000.00\n"
+            "Ozon,2026-11-02,2026-11-08,1000.00\nOzon,2026-11-05,2026-11-12,1000.00\n",
         )
         done = run_cli(str(o), str(p))
         self.assertEqual(done.returncode, 2)
-        self.assertIn("выплата в строке 2 не разобрана — период пересекается с выплатой в строке 3", done.stdout)
-        self.assertIn("выплата в строке 3 не разобрана — период пересекается с выплатой в строке 2", done.stdout)
+        self.assertEqual(done.stdout.count("ОСТАНОВЛЕНО — сумму не считаю:"), 4)
+        for other in (3, 2, 5, 4):
+            self.assertIn(f"  период пересекается с выплатой в строке {other}\n", done.stdout)
         self.assertNotIn("ОБЪЯСНЕНО", done.stdout)
+        self.assertNotIn("Вне периодов", done.stdout)
+
+    def test_fewer_cells_than_columns(self) -> None:
+        o, p = self.files("WB,2026-11-02,W-1,A-01,продажа\n", "WB,2026-11-02,2026-11-08,0.00\n")
+        self.assertIn("строка 2: в строке меньше ячеек, чем столбцов", run_cli(str(o), str(p)).stdout)
+
+    def test_not_utf8_exit_1(self) -> None:
+        _, p = self.files("", "WB,2026-11-02,2026-11-08,0.00\n")
+        o = self.dir / "cp1251.csv"
+        o.write_bytes((OPS_HEADER + "WB,2026-11-02,W-1,A-01,продажа,1.00\n").encode("cp1251"))
+        done = run_cli(str(o), str(p))
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("не в кодировке UTF-8", done.stderr)
 
     def test_wrong_columns_exit_1(self) -> None:
         _, p = self.files("", "WB,2026-11-02,2026-11-08,0.00\n")
-        o = self.dir / "без_столбцов.csv"
+        o = self.dir / "no_columns.csv"
         o.write_text("дата,сумма\n2026-11-02,1.00\n", encoding="utf-8")
         done = run_cli(str(o), str(p))
         self.assertEqual(done.returncode, 1)
         self.assertIn("нужны площадка, дата, заказ, артикул, вид, сумма", done.stderr)
 
-    def test_missing_file_exit_1(self) -> None:
-        done = run_cli(str(self.dir / "нет.csv"), str(self.dir / "нет.csv"))
+    def test_missing_file_exit_1_on_non_utf8_console(self) -> None:
+        # Как в консоли Windows: кодировка вывода не UTF-8, сообщение всё равно читается.
+        missing = str(self.dir / "missing.csv")
+        done = run_cli(missing, missing, env={"PYTHONIOENCODING": "cp1252"})
         self.assertEqual(done.returncode, 1)
         self.assertIn("файл не открылся", done.stderr)
 
@@ -190,19 +238,40 @@ class Verdicts(unittest.TestCase):
 class LessonTask(unittest.TestCase):
     """Задача на занятие 18.11 (README, «Задача на занятие»).
 
-    Снять @unittest.skip, когда проверка ставки готова: тест должен пройти.
+    Снять оба @unittest.skip, когда проверка ставки готова: тесты должны пройти.
     """
+
+    def section(self, text: str, header: str) -> list[str]:
+        """Строки отчёта от заголовка выплаты до пустой строки."""
+        lines = text.splitlines()
+        start = next(i for i, s in enumerate(lines) if s.startswith(header))
+        end = next((i for i in range(start, len(lines)) if not lines[i]), len(lines))
+        return lines[start:end]
 
     @unittest.skip("задача на занятие: сверка комиссии со ставкой артикула")
     def test_commission_not_at_rate(self) -> None:
         d = EXAMPLES / "week"
         done = run_cli(str(d / "operations.csv"), str(d / "payouts.csv"), "--rates", str(d / "rates.csv"))
-        flagged = [s for s in done.stdout.splitlines() if "комиссия не по ставке" in s]
+        self.assertEqual(done.returncode, 2, done.stderr)
+        wb = self.section(done.stdout, "WB ·")
+        self.assertEqual(wb[1], "ОБЪЯСНЕНО: 13 операций периода дают ровно сумму выплаты.")
         self.assertEqual(
-            flagged,
-            ["  комиссия не по ставке: строка 12, заказ W-1003 — ожидалось −322,50 ₽, удержано −387,00 ₽, разница 64,50 ₽"],
+            wb[-1],
+            "  комиссия не по ставке: строка 12, заказ W-1003 — ожидалось −322,50 ₽, удержано −387,00 ₽, разница 64,50 ₽",
         )
-        self.assertIn("ОБЪЯСНЕНО", done.stdout)
+        self.assertEqual(done.stdout.count("  комиссия не "), 1)
+
+    @unittest.skip("задача на занятие: комиссия без ставки — не проверено")
+    def test_commission_without_rate_is_not_checked(self) -> None:
+        d = EXAMPLES / "week"
+        with tempfile.TemporaryDirectory() as tmp:
+            rates = Path(tmp) / "rates.csv"
+            kept = [s for s in (d / "rates.csv").read_text(encoding="utf-8").splitlines() if ",A-02," not in s]
+            rates.write_text("\n".join(kept) + "\n", encoding="utf-8")
+            done = run_cli(str(d / "operations.csv"), str(d / "payouts.csv"), "--rates", str(rates))
+        wb = self.section(done.stdout, "WB ·")
+        self.assertIn("  комиссия не проверена: строка 6, заказ W-1002 — нет ставки для артикула A-02", wb)
+        self.assertEqual([s for s in wb if s.startswith("  комиссия") and "строка 6" in s and "не проверена" not in s], [])
 
 
 if __name__ == "__main__":

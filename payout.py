@@ -304,7 +304,7 @@ def explain(
     # Пересекающиеся периоды одной площадки посчитали бы одну операцию дважды.
     others = [p.line for p in payouts if p is not payout and p.overlaps(payout)]
     if others:
-        whom = plural(len(others), "выплатой в строке", "выплатами в строках", "выплатами в строках")
+        whom = "выплатой в строке" if len(others) == 1 else "выплатами в строках"
         stops.append(f"период пересекается с {whom} {', '.join(map(str, others))}")
     stops += [f"строка {pr.line}: {pr.reason}" for pr in problems if pr.blocks(payout)]
     if stops:
@@ -355,7 +355,8 @@ def money(value: Decimal, signed: bool = False) -> str:
 
 
 def lines_ref(lines: Sequence[int]) -> str:
-    return f"{plural(len(lines), 'строка', 'строки', 'строки')} {', '.join(map(str, lines))}"
+    # Перед списком номеров нет числа, поэтому форма зависит только от того, один номер или больше.
+    return f"{'строка' if len(lines) == 1 else 'строки'} {', '.join(map(str, lines))}"
 
 
 def render(report: Report) -> str:
@@ -394,10 +395,10 @@ def render(report: Report) -> str:
         out.append(f"{Verdict.STOPPED.value} — выплата в строке {pp.line} не разобрана: {pp.reason}.")
         out.append("")
     if report.outside:
-        verb = plural(len(report.outside), "не вошла", "не вошли", "не вошли")
+        verb = "не вошла" if len(report.outside) == 1 else "не вошли"
         out.append(f"Вне периодов выплат, в расчёт {verb}: {lines_ref(report.outside)}.")
     if report.unparsed_outside:
-        verb = plural(len(report.unparsed_outside), "не разобрана", "не разобраны", "не разобраны")
+        verb = "не разобрана" if len(report.unparsed_outside) == 1 else "не разобраны"
         out.append(f"Вне периодов выплат, {verb}:")
         out.extend(f"  строка {pr.line}: {pr.reason}" for pr in report.unparsed_outside)
     return "\n".join(out).rstrip() + "\n"

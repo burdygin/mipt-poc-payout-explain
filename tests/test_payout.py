@@ -152,6 +152,11 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("ОБЪЯСНЕНО: 2 операции периода дают ровно сумму выплаты.", done.stdout)
 
+    def test_list_of_21_rows_is_plural(self) -> None:
+        ops = "".join(f"WB,2026-11-{(i % 28) + 1:02d},W-{i},A-01,продажа,1.00\n" for i in range(21))
+        o, p = self.files(ops, "")
+        self.assertIn("Вне периодов выплат, в расчёт не вошли: строки 2, 3,", run_cli(str(o), str(p)).stdout)
+
     def test_one_operation_singular(self) -> None:
         o, p = self.files("WB,2026-11-02,W-1,A-01,продажа,1000.00\n", "WB,2026-11-02,2026-11-08,1000.00\n")
         self.assertIn("ОБЪЯСНЕНО: 1 операция периода даёт ровно сумму выплаты.", run_cli(str(o), str(p)).stdout)
@@ -261,7 +266,7 @@ class LessonTask(unittest.TestCase):
         )
         self.assertEqual(done.stdout.count("  комиссия не "), 1)
 
-    @unittest.skip("задача на занятие: комиссия без ставки — не проверено")
+    @unittest.skip("задача на занятие: комиссия без ставки — не проверена")
     def test_commission_without_rate_is_not_checked(self) -> None:
         d = EXAMPLES / "week"
         with tempfile.TemporaryDirectory() as tmp:

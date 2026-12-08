@@ -454,7 +454,7 @@ def render(report: Report) -> str:
         n = sum(len(k.lines) for k in e.breakdown)
         if e.verdict is Verdict.EXPLAINED:
             ops = plural(n, "операция периода даёт", "операции периода дают", "операций периода дают")
-            out.append(f"{e.verdict.value}: {n} {ops} ровно сумму выплаты.")
+            out.append(f"{e.verdict.value}: {f'{n:,}'.replace(',', ' ')} {ops} ровно сумму выплаты.")
         elif n == 0:
             out.append(f"{e.verdict.value}: за период нет ни одной операции — ручной разбор.")
         else:

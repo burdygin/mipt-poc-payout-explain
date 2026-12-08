@@ -238,7 +238,7 @@ class Verdicts(unittest.TestCase):
         o, p = self.files(ops, "WB,2026-11-02,2026-11-08,50000.00\n")
         done = run_cli(str(o), str(p))
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("ОБЪЯСНЕНО: 100000 операций", done.stdout)
+        self.assertIn("ОБЪЯСНЕНО: 100 000 операций", done.stdout)
         self.assertIn("строки 2, 4, 6, 8, 10, 12, 14, 16, 18, 20 и ещё 49 990", done.stdout)
         self.assertEqual(done.stdout.count("и ещё 49 990"), 2)
         self.assertLess(len(done.stdout.encode("utf-8")), 1024)

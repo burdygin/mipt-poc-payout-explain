@@ -6,10 +6,13 @@ import sys
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Optional, Sequence
 
 from payout import (
+    OPERATION_COLUMNS,
+    PAYOUT_COLUMNS,
     InputError,
     Malformed,
     Marketplace,
@@ -30,6 +33,7 @@ class Comparison:
     payout: PayoutKey | PayoutProblem
     expected: Optional[Verdict]
     actual: Optional[Verdict]
+    baseline: Optional[Verdict] = None
 
     @property
     def correct(self) -> bool:
@@ -52,6 +56,7 @@ class Comparison:
             self.expected.value if self.expected else "нет разметки",
             self.actual.value if self.actual else "нет выплаты",
             "✓" if self.correct else "✗",
+            self.baseline.value if self.baseline else "—",
         )
 
 
@@ -80,6 +85,42 @@ def read_labels(path: Path) -> dict[str, dict[PayoutKey, Verdict]]:
     return cases
 
 
+def _loose_date(raw: str) -> Optional[date]:
+    try:
+        return _parse_date(raw, "дата")
+    except ValueError:
+        return None
+
+
+def _loose_money(raw: str) -> Decimal:
+    try:
+        return Decimal(raw.replace(" ", "").replace("\u00a0", "").replace("\u202f", "").replace(",", "."))
+    except InvalidOperation:
+        return Decimal(0)
+
+
+def plain_sum(folder: Path, key: PayoutKey) -> Verdict:
+    """Исходный способ, как в таблице: сложить суммы строк площадки с датой в периоде и сравнить с выплатой.
+
+    Файл читается так же, как в payout.py, но правил строки нет: вид, знак, число знаков после запятой
+    и пересечение периодов не проверяются; нераспознанная дата в период не попадает. Ответов два.
+    """
+    marketplace, start, end = key
+    paid = [
+        _loose_money(r["выплата"]) for _, r in _read_rows(folder / "payouts.csv", PAYOUT_COLUMNS)
+        if not isinstance(r, Malformed) and r["площадка"].casefold() == marketplace.value.casefold()
+        and _loose_date(r["с"]) == start and _loose_date(r["по"]) == end
+    ]
+    total = Decimal(0)
+    for _, r in _read_rows(folder / "operations.csv", OPERATION_COLUMNS):
+        if isinstance(r, Malformed) or r["площадка"].casefold() != marketplace.value.casefold():
+            continue
+        day = _loose_date(r["дата"])
+        if day is not None and start <= day <= end:
+            total += _loose_money(r["сумма"])
+    return Verdict.EXPLAINED if paid and total == paid[0] else Verdict.MISMATCH
+
+
 def compare(root: Path) -> list[Comparison]:
     cases = read_labels(root / "labels.csv")
     for folder in sorted(root.iterdir()):
@@ -93,9 +134,9 @@ def compare(root: Path) -> list[Comparison]:
         for explanation in report.explanations:
             p = explanation.payout
             key = (p.marketplace, p.start, p.end)
-            comparisons.append(Comparison(case, key, pending.pop(key, None), explanation.verdict))
+            comparisons.append(Comparison(case, key, pending.pop(key, None), explanation.verdict, plain_sum(folder, key)))
         for key, verdict in pending.items():
-            comparisons.append(Comparison(case, key, verdict, None))
+            comparisons.append(Comparison(case, key, verdict, None, plain_sum(folder, key)))
         for problem in report.payout_problems:
             comparisons.append(Comparison(case, problem, None, Verdict.STOPPED))
     return comparisons
@@ -120,7 +161,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
 
     rows = [comparison.row() for comparison in comparisons]
-    print_table([("Случай", "Площадка", "Период", "Ожидание", "Ответ", "✓/✗"), *rows])
+    print_table([("Случай", "Площадка", "Период", "Ожидание", "Ответ", "✓/✗", "Простая сумма"), *rows])
     matrix = Counter((c.expected, c.actual) for c in comparisons)
     print("\nОжидание × ответ")
     matrix_rows = [("Ожидание", *(verdict.value for verdict in Verdict))]
@@ -131,6 +172,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     correct = sum(c.correct for c in comparisons)
     false_explained = sum(c.false_explained for c in comparisons)
     print(f"\nВерных ответов: {correct} из {len(comparisons)} · ложных «ОБЪЯСНЕНО»: {false_explained}")
+    labeled = [c for c in comparisons if c.expected is not None and c.baseline is not None]
+    plain_correct = sum(c.baseline is c.expected for c in labeled)
+    plain_false = sum(c.baseline is Verdict.EXPLAINED and c.expected is not Verdict.EXPLAINED for c in labeled)
+    print(f"Исходный способ — простая сумма за период: {plain_correct} из {len(labeled)} · ложных «ОБЪЯСНЕНО»: {plain_false}")
     return 0 if correct == len(comparisons) and false_explained == 0 else 2
 
 

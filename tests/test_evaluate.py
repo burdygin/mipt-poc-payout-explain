@@ -25,9 +25,33 @@ class Evaluate(unittest.TestCase):
     def test_labeled_payouts_meet_threshold(self) -> None:
         done = run_evaluate(LABELED)
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout.count("| ✓\n"), 29)
+        self.assertEqual(done.stdout.count("| ✓   |"), 29)
         self.assertIn("Ожидание × ответ", done.stdout)
         self.assertIn("Верных ответов: 29 из 29 · ложных «ОБЪЯСНЕНО»: 0", done.stdout)
+        # Исходный способ на тех же выплатах: ложные «объяснено» в L05, L09, L10, L14.
+        self.assertIn("Исходный способ — простая сумма за период: 21 из 29 · ложных «ОБЪЯСНЕНО»: 4", done.stdout)
+
+    def test_plain_sum_says_explained_where_program_stops(self) -> None:
+        # Два периода одной площадки пересекаются: сумма сходится, но одна операция вошла бы в обе выплаты.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            case = root / "case"
+            case.mkdir()
+            (case / "operations.csv").write_text(
+                "площадка,дата,заказ,артикул,вид,сумма\nWB,2026-11-05,W-1,A-01,продажа,100.00\n", encoding="utf-8"
+            )
+            (case / "payouts.csv").write_text(
+                "площадка,с,по,выплата\nWB,2026-11-02,2026-11-08,100.00\nWB,2026-11-05,2026-11-11,100.00\n",
+                encoding="utf-8",
+            )
+            (root / "labels.csv").write_text(
+                LABEL_HEADER + "case,WB,2026-11-02,2026-11-08,ОСТАНОВЛЕНО\ncase,WB,2026-11-05,2026-11-11,ОСТАНОВЛЕНО\n",
+                encoding="utf-8",
+            )
+            done = run_evaluate(root)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("Верных ответов: 2 из 2 · ложных «ОБЪЯСНЕНО»: 0", done.stdout)
+        self.assertIn("Исходный способ — простая сумма за период: 0 из 2 · ложных «ОБЪЯСНЕНО»: 2", done.stdout)
 
     def test_false_explained_counts_as_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

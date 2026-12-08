@@ -72,6 +72,12 @@ class InputError(Exception):
     """Файл нельзя прочитать как вход: его нет, в нём не те столбцы или не та кодировка."""
 
 
+class ColumnsError(InputError):
+    def __init__(self, path: Path, header: tuple[str, ...], columns: Sequence[str]) -> None:
+        super().__init__(f"{path}: {_columns_problem(header, columns)}")
+        self.header = header
+
+
 @dataclass(frozen=True)
 class Operation:
     line: int
@@ -208,12 +214,16 @@ def _required(row: dict[str, str], key: str, missing: str) -> str:
     return row[key]
 
 
-def _csv_header(first_line: str) -> tuple[str, tuple[str, ...]]:
+def _csv_header(first_line: str) -> tuple[str, tuple[str, ...], int]:
     # Только шапка определяет разделитель: запятая в сумме на выбор не влияет.
     tokens = re.finditer(r'"(?:[^"]|"")*"|([;,])', first_line)
     delimiter = next((token[1] for token in tokens if token[1]), ",")
     cells = next(csv.reader([first_line], delimiter=delimiter))
-    return delimiter, tuple(cell.strip().casefold() for cell in cells)
+    header = tuple(cell.strip().casefold() for cell in cells)
+    end = len(header)
+    while end and not header[end - 1]:
+        end -= 1
+    return delimiter, header[:end], len(header)
 
 
 def _columns_problem(header: tuple[str, ...], columns: Sequence[str]) -> str:
@@ -239,12 +249,9 @@ def _read_rows(path: Path, columns: Sequence[str]) -> Iterator[tuple[int, dict[s
         raise InputError(f"{path}: файл не открылся ({error.strerror})") from None
     try:
         with handle:
-            delimiter, header = _csv_header(handle.readline())
-            width = len(header)
-            while header and not header[-1]:
-                header = header[:-1]
+            delimiter, header, width = _csv_header(handle.readline())
             if header != tuple(columns):
-                raise InputError(f"{path}: {_columns_problem(header, columns)}")
+                raise ColumnsError(path, header, columns)
             reader = csv.reader(handle, delimiter=delimiter)
             for cells in reader:
                 line = reader.line_num + 1
@@ -362,7 +369,12 @@ def explain(
 
 
 def build_report(operations_path: Path, payouts_path: Path) -> Report:
-    operations, row_problems = read_operations(operations_path)
+    try:
+        operations, row_problems = read_operations(operations_path)
+    except ColumnsError as error:
+        if error.header == PAYOUT_COLUMNS and _has_operations_header(payouts_path):
+            raise InputError("похоже, файлы перепутаны местами: первым — операции, вторым — выплаты") from None
+        raise
     payouts, payout_problems = read_payouts(payouts_path)
     explanations = tuple(explain(p, payouts, operations, row_problems) for p in payouts)
     outside = tuple(
@@ -370,6 +382,15 @@ def build_report(operations_path: Path, payouts_path: Path) -> Report:
     )
     unparsed_outside = tuple(pr for pr in row_problems if not any(pr.blocks(p) for p in payouts))
     return Report(explanations, tuple(payout_problems), outside, unparsed_outside)
+
+
+def _has_operations_header(path: Path) -> bool:
+    try:
+        with path.open(encoding="utf-8-sig", newline="") as handle:
+            _, header, _ = _csv_header(handle.readline())
+    except (OSError, UnicodeDecodeError, csv.Error):
+        return False
+    return header == OPERATION_COLUMNS
 
 
 # ---------- результат ----------
@@ -444,10 +465,17 @@ def render(report: Report) -> str:
     return "\n".join(out).rstrip() + "\n"
 
 
+class PayoutArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        self.exit(1, (
+            "Не удалось запустить: укажите два файла CSV, первым — операции, вторым — выплаты.\n"
+            "Запуск: python3 payout.py ОПЕРАЦИИ ВЫПЛАТЫ\n"
+            "Пример: python3 payout.py examples/week/operations.csv examples/week/payouts.csv\n"
+        ))
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Объяснить выплату маркетплейса за период по операциям площадки."
-    )
+    parser = PayoutArgumentParser(description="Объяснить выплату маркетплейса за период по операциям площадки.")
     parser.add_argument("operations", type=Path, help="CSV операций: " + ",".join(OPERATION_COLUMNS))
     parser.add_argument("payouts", type=Path, help="CSV выплат: " + ",".join(PAYOUT_COLUMNS))
     args = parser.parse_args(argv)

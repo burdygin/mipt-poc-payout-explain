@@ -144,6 +144,29 @@ class RowRules(unittest.TestCase):
         self.assertIsInstance(parsed, Operation)
 
 
+class Invocation(unittest.TestCase):
+    def test_missing_and_extra_arguments_exit_1(self) -> None:
+        for args in ((), ("operations.csv",), ("a.csv", "b.csv", "--unknown")):
+            with self.subTest(args=args):
+                done = run_cli(*args)
+                self.assertEqual(done.returncode, 1)
+                self.assertEqual(done.stdout, "")
+                self.assertIn("Не удалось запустить", done.stderr)
+                self.assertIn("python3 payout.py examples/week/operations.csv examples/week/payouts.csv", done.stderr)
+
+    def test_help_exit_0(self) -> None:
+        done = run_cli("-h")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("Объяснить выплату маркетплейса", done.stdout)
+
+    def test_swapped_files_exit_1(self) -> None:
+        d = EXAMPLES / "week_excel"
+        done = run_cli(str(d / "payouts.csv"), str(d / "operations.csv"))
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("похоже, файлы перепутаны местами: первым — операции, вторым — выплаты", done.stderr)
+        self.assertEqual(done.stdout, "")
+
+
 class Verdicts(unittest.TestCase):
     """Три ответа, остановки и коды выхода на собранных в тесте файлах."""
 

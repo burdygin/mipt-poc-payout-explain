@@ -61,6 +61,15 @@ class Examples(unittest.TestCase):
     def test_bad_row(self) -> None:
         self.check("bad_row")
 
+    def test_week_excel(self) -> None:
+        d = EXAMPLES / "week_excel"
+        done = subprocess.run(
+            [sys.executable, str(ROOT / "payout.py"), str(d / "operations.csv"), str(d / "payouts.csv")],
+            capture_output=True,
+        )
+        self.assertEqual(done.returncode, 2, done.stderr.decode("utf-8"))
+        self.assertEqual(done.stdout, (EXAMPLES / "week" / "expected.txt").read_bytes())
+
 
 class RowRules(unittest.TestCase):
     """Когда строку можно взять в расчёт; иначе — остановка с причиной."""

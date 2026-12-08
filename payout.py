@@ -26,8 +26,9 @@ from datetime import date
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from typing import Iterator, Optional, Sequence
+from typing import Iterator, Optional, Sequence, TypeVar
 
+E = TypeVar("E", bound=Enum)
 KOPECK = Decimal("0.01")
 MONEY = re.compile(r"-?(?:\d+|\d{1,3}(?:[ \u00a0\u202f]\d{3})+)(?:[.,]\d{1,2})?")
 MONEY_NORMALIZATION = str.maketrans({",": ".", " ": None, "\u00a0": None, "\u202f": None})
@@ -178,9 +179,10 @@ class Malformed:
         self.reason = reason
 
 
-def _parse_enum(enum: type[Enum], raw: str, what: str):
+def _parse_enum(enum: type[E], raw: str, what: str) -> E:
+    """Значение из списка без учёта регистра: «wb» и «WB», «Продажа» и «продажа» — одно и то же."""
     for member in enum:
-        if member.value == raw:
+        if member.value.casefold() == raw.casefold():
             return member
     allowed = ", ".join(m.value for m in enum)
     raise ValueError(f"{what} «{raw}» не из списка: {allowed}")

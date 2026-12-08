@@ -48,7 +48,7 @@ def row(**cells: str) -> dict[str, str]:
 
 
 class Examples(unittest.TestCase):
-    """Примеры из README: вывод совпадает с expected.txt побайтно."""
+    """Примеры из README: вывод совпадает с expected.txt целиком; файл из Excel — с выводом обычного CSV побайтно."""
 
     def check(self, folder: str) -> None:
         d = EXAMPLES / folder

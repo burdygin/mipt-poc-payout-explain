@@ -30,7 +30,10 @@ from pathlib import Path
 from typing import Iterator, Optional, Sequence
 
 KOPECK = Decimal("0.01")
-MONEY = re.compile(r"-?\d+(\.\d{1,2})?")
+MONEY = re.compile(r"-?(?:\d+|\d{1,3}(?:[ \u00a0\u202f]\d{3})+)(?:[.,]\d{1,2})?")
+MONEY_NORMALIZATION = str.maketrans({",": ".", " ": None, "\u00a0": None, "\u202f": None})
+ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+RU_DATE = re.compile(r"([0-9]{2})\.([0-9]{2})\.([0-9]{4})")
 
 
 class Marketplace(Enum):
@@ -179,23 +182,54 @@ def _parse_enum(enum: type[Enum], raw: str, what: str):
 
 def _parse_date(raw: str, what: str) -> date:
     try:
-        return date.fromisoformat(raw)
+        if ISO_DATE.fullmatch(raw):
+            return date.fromisoformat(raw)
+        russian = RU_DATE.fullmatch(raw)
+        if russian:
+            day, month, year = russian.groups()
+            return date(int(year), int(month), int(day))
     except ValueError:
-        raise ValueError(f"{what} «{raw}» не в виде ГГГГ-ММ-ДД") from None
+        pass
+    raise ValueError(f"{what} «{raw}» не дата в формате ГГГГ-ММ-ДД или ДД.ММ.ГГГГ")
 
 
 def _parse_money(raw: str, what: str) -> Decimal:
     if not MONEY.fullmatch(raw):
         raise ValueError(
-            f"{what} «{raw}» не сумма: нужны цифры, дробная часть через точку, не больше двух знаков"
+            f"{what} «{raw}» не сумма: например, 1884,63, 1 884.63 или -747,50. "
+            "После точки или запятой до двух цифр, пробелы только между группами по три цифры"
         )
-    return Decimal(raw)
+    return Decimal(raw.translate(MONEY_NORMALIZATION))
 
 
 def _required(row: dict[str, str], key: str, missing: str) -> str:
     if not row[key]:
         raise ValueError(missing)
     return row[key]
+
+
+def _csv_header(first_line: str) -> tuple[str, tuple[str, ...]]:
+    # Только шапка определяет разделитель: запятая в сумме на выбор не влияет.
+    tokens = re.finditer(r'"(?:[^"]|"")*"|([;,])', first_line)
+    delimiter = next((token[1] for token in tokens if token[1]), ",")
+    cells = next(csv.reader([first_line], delimiter=delimiter))
+    return delimiter, tuple(cell.strip().casefold() for cell in cells)
+
+
+def _columns_problem(header: tuple[str, ...], columns: Sequence[str]) -> str:
+    missing = [column for column in columns if column not in header]
+    extra: list[str] = []
+    seen: set[str] = set()
+    for column in header:
+        if column not in columns or column in seen:
+            extra.append(column or "(без названия)")
+        seen.add(column)
+    if missing or extra:
+        return (
+            f"не хватает столбцов: {', '.join(missing) or 'нет'}. "
+            f"Лишние столбцы: {', '.join(extra) or 'нет'}"
+        )
+    return f"поставьте столбцы в таком порядке: {', '.join(columns)}"
 
 
 def _read_rows(path: Path, columns: Sequence[str]) -> Iterator[tuple[int, dict[str, str] | Malformed]]:
@@ -205,19 +239,25 @@ def _read_rows(path: Path, columns: Sequence[str]) -> Iterator[tuple[int, dict[s
         raise InputError(f"{path}: файл не открылся ({error.strerror})") from None
     try:
         with handle:
-            reader = csv.DictReader(handle)
-            header = tuple(reader.fieldnames or ())
+            delimiter, header = _csv_header(handle.readline())
+            width = len(header)
+            while header and not header[-1]:
+                header = header[:-1]
             if header != tuple(columns):
-                raise InputError(
-                    f"{path}: столбцы {', '.join(header) or '—'}; нужны {', '.join(columns)}"
-                )
-            for row in reader:
-                if None in row:
-                    yield reader.line_num, Malformed("в строке больше ячеек, чем столбцов")
-                elif None in row.values():
-                    yield reader.line_num, Malformed("в строке меньше ячеек, чем столбцов")
+                raise InputError(f"{path}: {_columns_problem(header, columns)}")
+            reader = csv.reader(handle, delimiter=delimiter)
+            for cells in reader:
+                line = reader.line_num + 1
+                if not cells:
+                    continue
+                if len(cells) > width:
+                    yield line, Malformed("в строке больше ячеек, чем столбцов")
+                elif len(cells) < len(header):
+                    yield line, Malformed("в строке меньше ячеек, чем столбцов")
+                elif any(cell.strip() for cell in cells[len(header):]):
+                    yield line, Malformed("заполнена ячейка в столбце без названия")
                 else:
-                    yield reader.line_num, {k: v.strip() for k, v in row.items()}
+                    yield line, {key: value.strip() for key, value in zip(header, cells)}
     except UnicodeDecodeError:
         raise InputError(f"{path}: файл не в кодировке UTF-8 — сохраните его как «CSV UTF-8»") from None
     except csv.Error as error:

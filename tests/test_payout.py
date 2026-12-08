@@ -94,8 +94,9 @@ class RowRules(unittest.TestCase):
         self.assertIsNone(p.marketplace)
 
     def test_bad_date_keeps_marketplace(self) -> None:
-        p = self.problem(дата="02.11.2026")
+        p = self.problem(дата="31.11.2026")
         self.assertIn("ГГГГ-ММ-ДД", p.reason)
+        self.assertIn("ДД.ММ.ГГГГ", p.reason)
         self.assertIs(p.marketplace, Marketplace.WB)
         self.assertIsNone(p.day)
 
@@ -114,12 +115,19 @@ class RowRules(unittest.TestCase):
         self.assertIn("вид «эквайринг»", self.problem(вид="эквайринг").reason)
 
     def test_amount_formats(self) -> None:
-        for raw in ("100,50", "100.005", "1e2", "+5.00", "сто"):
+        for raw in ("100.005", "1e2", "+5.00", "1 88,63", "5 ₽", "сто"):
             with self.subTest(raw=raw):
                 self.assertIn("не сумма", self.problem(сумма=raw).reason)
-        for raw, kind in (("100", "продажа"), ("100.5", "продажа"), ("-0.01", "комиссия")):
+        for raw, kind in (("100", "продажа"), ("100.5", "продажа"), ("-0.01", "комиссия"), ("100,50", "продажа")):
             with self.subTest(raw=raw):
                 self.assertIsInstance(payout.parse_operation(2, row(сумма=raw, вид=kind)), Operation)
+
+    def test_amount_with_grouped_thousands(self) -> None:
+        for raw in ("1 884,63", "1\u00a0884.63", "1\u202f884,63"):
+            with self.subTest(raw=raw):
+                operation = payout.parse_operation(2, row(сумма=raw))
+                assert isinstance(operation, Operation)
+                self.assertEqual(operation.amount, Decimal("1884.63"))
 
     def test_income_with_minus(self) -> None:
         self.assertIn("продажа с минусом", self.problem(сумма="-100.00").reason)
@@ -236,10 +244,32 @@ class Verdicts(unittest.TestCase):
     def test_wrong_columns_exit_1(self) -> None:
         _, p = self.files("", "WB,2026-11-02,2026-11-08,0.00\n")
         o = self.dir / "no_columns.csv"
-        o.write_text("дата,сумма\n2026-11-02,1.00\n", encoding="utf-8")
+        o.write_text("дата,сумма,валюта\n2026-11-02,1.00,рубль\n", encoding="utf-8")
         done = run_cli(str(o), str(p))
         self.assertEqual(done.returncode, 1)
-        self.assertIn("нужны площадка, дата, заказ, артикул, вид, сумма", done.stderr)
+        self.assertIn("не хватает столбцов: площадка, заказ, артикул, вид", done.stderr)
+        self.assertIn("Лишние столбцы: валюта", done.stderr)
+
+    def test_header_case_spaces_and_trailing_empty_columns(self) -> None:
+        o, p = self.files("", "WB,2026-11-02,2026-11-08,100.00\n")
+        o.write_text(
+            " Площадка ; ДАТА ;  Заказ;АРТИКУЛ;Вид;Сумма;;\n"
+            "WB;02.11.2026;W-1;A-01;продажа;100,00; ;\n",
+            encoding="utf-8",
+        )
+        done = run_cli(str(o), str(p))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("ОБЪЯСНЕНО", done.stdout)
+
+    def test_cell_under_empty_column_is_reported(self) -> None:
+        o, p = self.files("", "WB,2026-11-02,2026-11-08,100.00\n")
+        o.write_text(
+            OPS_HEADER.rstrip() + ",\nWB,2026-11-02,W-1,A-01,продажа,100.00,текст\n",
+            encoding="utf-8",
+        )
+        done = run_cli(str(o), str(p))
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("строка 2: заполнена ячейка в столбце без названия", done.stdout)
 
     def test_missing_file_exit_1_on_non_utf8_console(self) -> None:
         # Как в консоли Windows: кодировка вывода не UTF-8, сообщение всё равно читается.

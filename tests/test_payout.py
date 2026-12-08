@@ -29,6 +29,7 @@ def run_cli(*args: str, env: Optional[dict[str, str]] = None) -> subprocess.Comp
         capture_output=True,
         text=True,
         encoding="utf-8",
+        timeout=60,
         env={**os.environ, **(env or {})},
     )
 
@@ -196,6 +197,51 @@ class Verdicts(unittest.TestCase):
         ops = "".join(f"WB,2026-11-{(i % 28) + 1:02d},W-{i},A-01,продажа,1.00\n" for i in range(21))
         o, p = self.files(ops, "")
         self.assertIn("Вне периодов выплат, в расчёт не вошли: строки 2, 3,", run_cli(str(o), str(p)).stdout)
+
+    def test_row_list_cutoff(self) -> None:
+        first_ten = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11"
+        self.assertEqual(payout.lines_ref(range(2, 14)), f"строки {first_ten}, 12, 13")
+        self.assertEqual(payout.lines_ref(range(2, 15)), f"строки {first_ten} и ещё 3")
+
+    def test_coincident_rows_warn_without_changing_verdict(self) -> None:
+        same = "WB,2026-11-02,W-1,A-01,продажа,1000.00\n"
+        other = "WB,2026-11-02,W-1,A-02,продажа,1000.00\n"
+        for count, refs in ((2, "2 и 4"), (3, "2, 4 и 5")):
+            with self.subTest(count=count):
+                o, p = self.files(same + other + same * (count - 1),
+                                  f"WB,2026-11-02,2026-11-08,{1000 * (count + 1)}.00\n")
+                done = run_cli(str(o), str(p))
+                self.assertEqual(done.returncode, 2, done.stderr)
+                self.assertIn("ОБЪЯСНЕНО", done.stdout)
+                self.assertIn(
+                    f"  совпадают во всех полях: строки {refs} — проверьте, не дубль ли выгрузки",
+                    done.stdout.splitlines()[-1],
+                )
+                self.assertIn("итого", done.stdout.splitlines()[-2])
+
+    def test_duplicate_groups_do_not_cross_payouts(self) -> None:
+        same = "WB,2026-11-02,W-1,A-01,продажа,1000.00\n"
+        o, p = self.files(
+            same * 2 + same.replace("WB", "Ozon") + same.replace("11-02", "11-09"),
+            "WB,2026-11-02,2026-11-08,2000.00\nOzon,2026-11-02,2026-11-08,1000.00\n",
+        )
+        done = run_cli(str(o), str(p))
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("совпадают во всех полях: строки 2 и 3", done.stdout)
+        self.assertEqual(done.stdout.count("совпадают во всех полях"), 1)
+
+    def test_100000_operations_have_short_output(self) -> None:
+        ops = "".join(
+            f"WB,2026-11-02,W-{i},A-01,продажа,2.00\nWB,2026-11-02,W-{i},A-01,комиссия,-1.00\n"
+            for i in range(50_000)
+        )
+        o, p = self.files(ops, "WB,2026-11-02,2026-11-08,50000.00\n")
+        done = run_cli(str(o), str(p))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("ОБЪЯСНЕНО: 100000 операций", done.stdout)
+        self.assertIn("строки 2, 4, 6, 8, 10, 12, 14, 16, 18, 20 и ещё 49 990", done.stdout)
+        self.assertEqual(done.stdout.count("и ещё 49 990"), 2)
+        self.assertLess(len(done.stdout.encode("utf-8")), 1024)
 
     def test_one_operation_singular(self) -> None:
         o, p = self.files("WB,2026-11-02,W-1,A-01,продажа,1000.00\n", "WB,2026-11-02,2026-11-08,1000.00\n")

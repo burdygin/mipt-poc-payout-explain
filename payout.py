@@ -9,9 +9,8 @@
   НЕ СХОДИТСЯ   операций файла не хватает, чтобы объяснить выплату, — ручной разбор;
   ОСТАНОВЛЕНО   строку или выплату не удалось разобрать, сумма не считается.
 
-Код выхода: 0 — все выплаты объяснены; 2 — есть необъяснённые или остановленные
-(это честный ответ, а не сбой); 1 — запустить не удалось (нет файла, не те столбцы,
-не та кодировка).
+Код выхода: 0 — все выплаты объяснены без замечаний; 2 — есть что проверить;
+1 — запустить не удалось (аргументы, файл, столбцы или кодировка).
 
 Только стандартная библиотека Python 3.9+.
 """
@@ -150,6 +149,7 @@ class Explanation:
     breakdown: tuple[KindTotal, ...]
     computed: Decimal
     stops: tuple[str, ...]  # причины остановки, по одной на строку отчёта
+    coincident_lines: tuple[tuple[int, ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -164,7 +164,7 @@ class Report:
         return (
             bool(self.explanations)
             and not self.payout_problems
-            and all(e.verdict is Verdict.EXPLAINED for e in self.explanations)
+            and all(e.verdict is Verdict.EXPLAINED and not e.coincident_lines for e in self.explanations)
         )
 
 
@@ -341,6 +341,14 @@ def read_payouts(path: Path) -> tuple[list[Payout], list[PayoutProblem]]:
 # ---------- обработка ----------
 
 
+def _coincident_lines(operations: Sequence[Operation]) -> tuple[tuple[int, ...], ...]:
+    groups: dict[tuple[Marketplace, date, str, str, Kind, Decimal], list[int]] = {}
+    for op in operations:
+        fields = (op.marketplace, op.day, op.order, op.sku, op.kind, op.amount)
+        groups.setdefault(fields, []).append(op.line)
+    return tuple(tuple(lines) for lines in groups.values() if len(lines) > 1)
+
+
 def explain(
     payout: Payout,
     payouts: Sequence[Payout],
@@ -352,7 +360,7 @@ def explain(
     others = [p.line for p in payouts if p is not payout and p.overlaps(payout)]
     if others:
         whom = "выплатой в строке" if len(others) == 1 else "выплатами в строках"
-        stops.append(f"период пересекается с {whom} {', '.join(map(str, others))}")
+        stops.append(f"период пересекается с {whom} {line_numbers(others)}")
     stops += [f"строка {pr.line}: {pr.reason}" for pr in problems if pr.blocks(payout)]
     if stops:
         return Explanation(payout, Verdict.STOPPED, (), Decimal(0), tuple(stops))
@@ -365,7 +373,7 @@ def explain(
     )
     computed = sum((k.total for k in breakdown), Decimal(0))
     verdict = Verdict.EXPLAINED if mine and computed == payout.amount else Verdict.MISMATCH
-    return Explanation(payout, verdict, breakdown, computed, ())
+    return Explanation(payout, verdict, breakdown, computed, (), _coincident_lines(mine))
 
 
 def build_report(operations_path: Path, payouts_path: Path) -> Report:
@@ -415,9 +423,18 @@ def money(value: Decimal, signed: bool = False) -> str:
     return f"{sign}{' '.join(groups)},{frac} ₽"
 
 
+def line_numbers(lines: Sequence[int], *, last_with_and: bool = False) -> str:
+    if len(lines) > 12:
+        remaining = f"{len(lines) - 10:,}".replace(",", " ")
+        return f"{', '.join(map(str, lines[:10]))} и ещё {remaining}"
+    if last_with_and and len(lines) > 1:
+        return f"{', '.join(map(str, lines[:-1]))} и {lines[-1]}"
+    return ", ".join(map(str, lines))
+
+
 def lines_ref(lines: Sequence[int]) -> str:
     # Перед списком номеров нет числа, поэтому форма зависит только от того, один номер или больше.
-    return f"{'строка' if len(lines) == 1 else 'строки'} {', '.join(map(str, lines))}"
+    return f"{'строка' if len(lines) == 1 else 'строки'} {line_numbers(lines)}"
 
 
 def render(report: Report) -> str:
@@ -451,6 +468,11 @@ def render(report: Report) -> str:
             out.append(f"  {k.kind.value:<12}{money(k.total, signed=True):>14}   {lines_ref(k.lines)}")
         if e.breakdown:
             out.append(f"  {'итого':<12}{money(e.computed):>14}")
+        for lines in e.coincident_lines:
+            out.append(
+                f"  совпадают во всех полях: строки {line_numbers(lines, last_with_and=True)}"
+                " — проверьте, не дубль ли выгрузки"
+            )
         out.append("")
     for pp in report.payout_problems:
         out.append(f"{Verdict.STOPPED.value} — выплата в строке {pp.line} не разобрана: {pp.reason}.")

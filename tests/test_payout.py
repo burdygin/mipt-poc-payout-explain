@@ -330,6 +330,14 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("ОБЪЯСНЕНО", done.stdout)
 
+    def test_marketplace_and_kind_ignore_letter_case(self) -> None:
+        # Шапка регистр прощает — значения тоже: «wb» и «Продажа» из таблицы не останавливают выплату.
+        o, p = self.files("wb,2026-11-02,W-1,A-01,Продажа,100.00\n", "Wb,2026-11-02,2026-11-08,100.00\n")
+        done = run_cli(str(o), str(p))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("WB · 02.11.2026–08.11.2026", done.stdout)
+        self.assertIn("ОБЪЯСНЕНО", done.stdout)
+
     def test_cell_under_empty_column_is_reported(self) -> None:
         o, p = self.files("", "WB,2026-11-02,2026-11-08,100.00\n")
         o.write_text(
